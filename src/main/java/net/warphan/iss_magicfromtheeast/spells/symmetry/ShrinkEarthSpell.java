@@ -16,6 +16,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.common.NeoForge;
@@ -27,6 +28,7 @@ import net.warphan.iss_magicfromtheeast.registries.MFTESoundRegistries;
 import javax.annotation.Nullable;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Shrink the Earth: hold the cast to draw the land under the crosshair toward you, then step forward to stand there.
@@ -37,12 +39,18 @@ public class ShrinkEarthSpell extends AbstractSpell {
     // How long the cast can be held while aiming before it lapses.
     private static final int AIM_TICKS = 400;
     private static final double MOB_REACH = 48;
+    // While a step is priced or paid, getManaCost answers with that step's cost, so Iron's own check and charge, and
+    // anything that hooks them (a shared mana pool, cost multipliers), see one number. Only the server thread sets it.
+    private static final ThreadLocal<Integer> PRICED_COST = new ThreadLocal<>();
 
     @Override
     public List<MutableComponent> getUniqueInfo(int spellLevel, LivingEntity caster) {
         return List.of(
                 Component.translatable("ui.irons_spellbooks.distance", Utils.stringTruncation(getBaseRange(spellLevel, caster), 1)),
-                Component.translatable("ui.iss_magicfromtheeast.shrink_earth_scaling", Math.round(ShrinkEarthTravel.MIN_COST_FRACTION * 100)),
+                Component.translatable("ui.iss_magicfromtheeast.shrink_earth_scaling", Math.round(ShrinkEarthTravel.NEAR_MIN_FRACTION * 100),
+                        Math.round(ShrinkEarthTravel.NEAR_MAX_FRACTION * 100), Math.round(ShrinkEarthTravel.MIN_COOLDOWN_FRACTION * 100)),
+                Component.translatable("ui.iss_magicfromtheeast.shrink_earth_far",
+                        Utils.stringTruncation(getBaseRange(spellLevel, caster) * ShrinkEarthTravel.FAR_START_RANGES, 0)),
                 Component.translatable("ui.iss_magicfromtheeast.shrink_earth_unbounded")
         );
     }
@@ -60,6 +68,59 @@ public class ShrinkEarthSpell extends AbstractSpell {
         this.baseManaCost = 30;
         this.manaCostPerLevel = 5;
         this.castTime = AIM_TICKS;
+    }
+
+    @Override
+    public int getManaCost(int spellLevel) {
+        Integer priced = PRICED_COST.get();
+        return priced != null ? priced : super.getManaCost(spellLevel);
+    }
+
+    /**
+     * The listed cost before config or host scaling: Iron's base cost plus the per-level part.
+     */
+    public int rawListedCost(int spellLevel) {
+        return baseManaCost + manaCostPerLevel * (spellLevel - 1);
+    }
+
+    /**
+     * Mana for a step, scaled the way the config and any host scale the listed cost, so near and far parts of the
+     * curve stay in the same units as every other spell.
+     */
+    public int stepCost(int spellLevel, double distance, double baseRange) {
+        int raw = rawListedCost(spellLevel);
+        int cost = ShrinkEarthTravel.manaCost(raw, distance, baseRange);
+        double scale = raw <= 0 ? 1 : (double) super.getManaCost(spellLevel) / raw;
+        return (int) Math.round(cost * scale);
+    }
+
+    /**
+     * Runs {@code action} with {@link #getManaCost} answering {@code cost}: how a step is checked and paid through Iron's
+     * own cast check and cast path.
+     */
+    public <T> T priced(int cost, Supplier<T> action) {
+        Integer previous = PRICED_COST.get();
+        PRICED_COST.set(cost);
+        try {
+            return action.get();
+        } finally {
+            if (previous == null) {
+                PRICED_COST.remove();
+            } else {
+                PRICED_COST.set(previous);
+            }
+        }
+    }
+
+    /**
+     * Whether the caster can pay {@code cost}, asked through Iron's cast check, so the same mana pool and units decide
+     * as for the charge.
+     */
+    public boolean canPay(int spellLevel, int cost, Player player, MagicData magicData) {
+        if (player.isCreative() || !magicData.getCastSource().consumesMana()) {
+            return true;
+        }
+        return priced(cost, () -> canBeCastedBy(spellLevel, magicData.getCastSource(), magicData, player).isSuccess());
     }
 
     @Override
@@ -96,7 +157,7 @@ public class ShrinkEarthSpell extends AbstractSpell {
     public void onServerPreCast(Level level, int spellLevel, LivingEntity entity, @Nullable MagicData playerMagicData) {
         super.onServerPreCast(level, spellLevel, entity, playerMagicData);
         if (entity instanceof ServerPlayer player) {
-            ShrinkEarthAim.start(player, getManaCost(spellLevel), getBaseRange(spellLevel, player));
+            ShrinkEarthAim.start(player, spellLevel, getBaseRange(spellLevel, player));
         }
     }
 

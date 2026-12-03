@@ -42,9 +42,16 @@ import java.util.concurrent.TimeoutException;
  * the server has not loaded can still be picked. Nothing here loads chunks.
  */
 public class ShrinkEarthTravel {
-    public static final float MIN_COST_FRACTION = 0.4f;
-    // Mana added for every e-fold of distance past the base range.
-    public static final float FAR_MANA_PER_E_FOLD = 40f;
+    // Mana, in the spell's own listed units (Iron's native mana): within the base range from 30% to 80% of the listed
+    // cost; past it, 80% plus MID_MANA_PER_E_FOLD for every e-fold of distance; from FAR_START_RANGES base ranges on, a
+    // further FAR_MANA_PER_BLOCK for every block, so crossing far country takes most of a mid-game pool.
+    public static final float NEAR_MIN_FRACTION = 0.3f;
+    public static final float NEAR_MAX_FRACTION = 0.8f;
+    public static final float MID_MANA_PER_E_FOLD = 40f;
+    public static final double FAR_START_RANGES = 8;
+    public static final double FAR_MANA_PER_BLOCK = 0.45;
+    // The cooldown keeps its own curve: 40% to 100% within the base range, then one more cooldown per e-fold.
+    public static final float MIN_COOLDOWN_FRACTION = 0.4f;
     public static final float RING_RADIUS = 1.8f;
     public static final double SEARCH_HORIZON = 4096;
     private static final double MIN_DISTANCE = 1.5;
@@ -60,16 +67,19 @@ public class ShrinkEarthTravel {
     // ---- Cost ----------------------------------------------------------------------------------------------------
 
     /**
-     * Mana for a step of {@code distance} blocks. Up to the base range it runs from 40% to 100% of the listed cost, as
-     * the teleport spells do; past it, it grows with the logarithm of the distance, so each doubling adds the same
-     * amount and a step across a mountain range stays affordable for a well equipped caster.
+     * Mana for a step of {@code distance} blocks, in the listed cost's units. Near and middle steps are cheap: 30% to
+     * 80% of the listed cost within the base range, then a logarithmic rise; from {@link #FAR_START_RANGES} base ranges
+     * on every block adds {@link #FAR_MANA_PER_BLOCK} on top, so the cost of a far step grows with its length.
      */
     public static int manaCost(int listedCost, double distance, double baseRange) {
         double range = Math.max(baseRange, 1);
         if (distance <= range) {
-            return Math.round(listedCost * nearFraction(distance, range));
+            float fraction = NEAR_MIN_FRACTION + (NEAR_MAX_FRACTION - NEAR_MIN_FRACTION) * Mth.clamp((float) (distance / range), 0f, 1f);
+            return Math.round(listedCost * fraction);
         }
-        return Math.round((float) (listedCost + FAR_MANA_PER_E_FOLD * Math.log(distance / range)));
+        double cost = listedCost * NEAR_MAX_FRACTION + MID_MANA_PER_E_FOLD * Math.log(distance / range)
+                + FAR_MANA_PER_BLOCK * Math.max(0, distance - FAR_START_RANGES * range);
+        return (int) Math.round(cost);
     }
 
     /**
@@ -85,7 +95,7 @@ public class ShrinkEarthTravel {
     }
 
     private static float nearFraction(double distance, double range) {
-        return MIN_COST_FRACTION + (1 - MIN_COST_FRACTION) * Mth.clamp((float) (distance / range), 0f, 1f);
+        return MIN_COOLDOWN_FRACTION + (1 - MIN_COOLDOWN_FRACTION) * Mth.clamp((float) (distance / range), 0f, 1f);
     }
 
     // ---- Near sight: real blocks in loaded chunks --------------------------------------------------------------------

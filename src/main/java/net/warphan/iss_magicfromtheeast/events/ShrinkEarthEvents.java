@@ -27,8 +27,11 @@ public class ShrinkEarthEvents {
             return;
         }
         ShrinkEarthAim.Session session = ShrinkEarthAim.get(player);
-        // A cast that ends without a step (it should not, but a lapsed aim must never charge) costs nothing.
-        event.setManaCost(session != null && session.isStepping() ? session.manaCost() : 0);
+        // A step is already priced through getManaCost, so its cost is left as Iron and any host computed it; a cast
+        // that ends without a step (it should not, but a lapsed aim must never charge) costs nothing.
+        if (session == null || !session.isStepping()) {
+            event.setManaCost(0);
+        }
     }
 
     @SubscribeEvent

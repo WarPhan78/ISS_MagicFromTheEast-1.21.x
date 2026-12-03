@@ -108,7 +108,7 @@ public class ShrinkEarthAim {
     public static final class Session {
         private final ServerPlayer player;
         private final ServerLevel level;
-        private final int listedCost;
+        private final int spellLevel;
         private final double baseRange;
         private Vec3 dir;
         private Vec3 resolvedDir;
@@ -139,10 +139,10 @@ public class ShrinkEarthAim {
         private int sentHash;
         private int ticksSinceSend;
 
-        private Session(ServerPlayer player, int listedCost, double baseRange) {
+        private Session(ServerPlayer player, int spellLevel, double baseRange) {
             this.player = player;
             this.level = player.serverLevel();
-            this.listedCost = listedCost;
+            this.spellLevel = spellLevel;
             this.baseRange = baseRange;
             this.dir = player.getLookAngle();
         }
@@ -165,7 +165,7 @@ public class ShrinkEarthAim {
         }
 
         public int manaCost() {
-            return ShrinkEarthTravel.manaCost(listedCost, distance(), baseRange);
+            return spell().stepCost(spellLevel, distance(), baseRange);
         }
 
         public float cooldownFactor() {
@@ -178,9 +178,9 @@ public class ShrinkEarthAim {
         return SESSIONS.get(player.getUUID());
     }
 
-    public static void start(ServerPlayer player, int listedCost, double baseRange) {
+    public static void start(ServerPlayer player, int spellLevel, double baseRange) {
         end(player);
-        Session session = new Session(player, listedCost, baseRange);
+        Session session = new Session(player, spellLevel, baseRange);
         SESSIONS.put(player.getUUID(), session);
         resolve(session);
         send(session, true);
@@ -259,19 +259,24 @@ public class ShrinkEarthAim {
             return;
         }
         MagicData magicData = MagicData.getPlayerMagicData(player);
-        var spell = MFTESpellRegistries.SHRINK_EARTH_SPELL.get();
+        ShrinkEarthSpell spell = spell();
         if (!magicData.isCasting() || !spell.getSpellId().equals(magicData.getCastingSpellId())) {
             return;
         }
-        boolean creativeFree = player.isCreative();
-        if (magicData.getCastSource().consumesMana() && !creativeFree && magicData.getMana() < session.manaCost()) {
-            LOGGER.debug("Shrink the Earth: step refused for {}, needs {} mana", player.getScoreboardName(), session.manaCost());
+        int spellLevel = magicData.getCastingSpellLevel();
+        int cost = session.manaCost();
+        // Checked and charged through Iron's own cast check and cast path with the same number, so a host that moves the
+        // mana to a shared pool decides both.
+        if (!spell.canPay(spellLevel, cost, player, magicData)) {
+            LOGGER.debug("Shrink the Earth: step refused for {}, needs {} mana", player.getScoreboardName(), cost);
             return;
         }
         session.stepDistance = session.distance();
         session.stepping = true;
-        int spellLevel = magicData.getCastingSpellLevel();
-        spell.castSpell(player.level(), spellLevel, player, magicData.getCastSource(), true);
+        spell.priced(cost, () -> {
+            spell.castSpell(player.level(), spellLevel, player, magicData.getCastSource(), true);
+            return null;
+        });
         spell.onServerCastComplete(player.level(), spellLevel, player, magicData, false);
     }
 
@@ -519,9 +524,10 @@ public class ShrinkEarthAim {
     private static void send(Session session, boolean force) {
         Vec3 mark = session.landing != null ? session.landing : session.aim;
         double distance = mark == null ? 0 : session.player.position().distanceTo(mark);
-        int cost = ShrinkEarthTravel.manaCost(session.listedCost, distance, session.baseRange);
+        ShrinkEarthSpell spell = spell();
+        int cost = spell.stepCost(session.spellLevel, distance, session.baseRange);
         MagicData magicData = MagicData.getPlayerMagicData(session.player);
-        boolean affordable = session.player.isCreative() || !magicData.getCastSource().consumesMana() || magicData.getMana() >= cost;
+        boolean affordable = spell.canPay(session.spellLevel, cost, session.player, magicData);
         int hash = java.util.Objects.hash(session.state, mark == null ? 0 : Mth.floor(mark.x * 4), mark == null ? 0 : Mth.floor(mark.y * 4),
                 mark == null ? 0 : Mth.floor(mark.z * 4), Math.round(session.readiness * 50), cost, affordable);
         if (!force && hash == session.sentHash && session.ticksSinceSend < 10) {
@@ -531,6 +537,10 @@ public class ShrinkEarthAim {
         session.ticksSinceSend = 0;
         PacketDistributor.sendToPlayer(session.player, new ShrinkEarthPackets.Target(session.state.ordinal(), mark == null ? Vec3.ZERO : mark,
                 mark != null, (float) distance, session.readiness, cost, affordable));
+    }
+
+    private static ShrinkEarthSpell spell() {
+        return (ShrinkEarthSpell) MFTESpellRegistries.SHRINK_EARTH_SPELL.get();
     }
 
     private static String generatorName(Session session) {
