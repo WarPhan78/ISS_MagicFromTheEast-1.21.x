@@ -50,6 +50,10 @@ public class ShrinkEarthTravel {
     private static final double MIN_DISTANCE = 1.5;
     private static final double STEP_BACK = 0.75;
     private static final double FAR_LANDING_SEARCH = 12;
+    // While the sight is this far above the ground it strides by half that height (up to the cap), which keeps the
+    // number of generator samples low; closer to the ground it steps finely so ridges are not skipped.
+    private static final double FAR_STRIDE_CLEARANCE = 48;
+    private static final double FAR_STRIDE_MAX = 64;
     private static final Vector3f WHITE = new Vector3f(1f, 1f, 1f);
     private static final Vector3f JADE = new Vector3f(0f, 0.64f, 0.42f);
 
@@ -216,13 +220,20 @@ public class ShrinkEarthTravel {
                                 int minY, int maxY, long deadlineNanos) throws TimeoutException {
         double previous = startDistance;
         double t = startDistance;
+        double clearance = 0;
         while (t < maxDistance) {
-            t = Math.min(maxDistance, t + Mth.clamp(t * 0.015, 2, 12));
+            double step = Mth.clamp(t * 0.03, 3, 32);
+            if (clearance > FAR_STRIDE_CLEARANCE) {
+                step = Math.max(step, Math.min(clearance * 0.5, FAR_STRIDE_MAX));
+            }
+            t = Math.min(maxDistance, t + step);
             Vec3 point = eye.add(dir.scale(t));
             if (point.y < minY || (point.y > maxY + 64 && dir.y >= 0)) {
                 return null;
             }
-            if (point.y <= heights.surface(Mth.floor(point.x), Mth.floor(point.z))) {
+            int surface = heights.surface(Mth.floor(point.x), Mth.floor(point.z));
+            clearance = point.y - surface;
+            if (point.y <= surface) {
                 double low = previous;
                 double high = t;
                 for (int i = 0; i < 10; i++) {

@@ -1,5 +1,6 @@
 package net.warphan.iss_magicfromtheeast.spells.symmetry;
 
+import com.mojang.logging.LogUtils;
 import io.redspace.ironsspellbooks.api.magic.MagicData;
 import io.redspace.ironsspellbooks.network.casting.CancelCastPacket;
 import net.minecraft.server.level.ServerLevel;
@@ -16,16 +17,21 @@ import net.warphan.iss_magicfromtheeast.ISS_MagicFromTheEast;
 import net.warphan.iss_magicfromtheeast.network.ShrinkEarthPackets;
 import net.warphan.iss_magicfromtheeast.registries.MFTESpellRegistries;
 
+import org.slf4j.Logger;
+
 import javax.annotation.Nullable;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Server side of aiming Shrink the Earth. While the caster holds the cast, the crosshair's target is resolved, the
@@ -35,30 +41,42 @@ import java.util.concurrent.TimeoutException;
 public class ShrinkEarthAim {
     public enum State { NONE, RESOLVING, LOADING, READY, FAILED }
 
+    private static final Logger LOGGER = LogUtils.getLogger();
+    private static final java.lang.management.ThreadMXBean CPU = java.lang.management.ManagementFactory.getThreadMXBean();
+
     private static final TicketType<ChunkPos> TICKET = TicketType.create(ISS_MagicFromTheEast.MOD_ID + ":shrink_earth", Comparator.comparingLong(ChunkPos::toLong), 200);
     private static final ExecutorService RESOLVER = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "MFTE Shrink the Earth sight");
         thread.setDaemon(true);
-        thread.setPriority(Thread.MIN_PRIORITY);
         return thread;
     });
     private static final Map<UUID, Session> SESSIONS = new HashMap<>();
     private static final double RETARGET_DEGREES = 0.1;
     private static final double STEP_DIRECTION_DEGREES = 1.5;
     private static final int STABLE_TICKS_BEFORE_LOADING = 4;
-    private static final int LOAD_TIMEOUT_TICKS = 200;
-    private static final long FAR_SIGHT_BUDGET_NANOS = 2_000_000_000L;
-    private static final int HEIGHT_CACHE_LIMIT = 50_000;
+    private static final int LOAD_TIMEOUT_TICKS = 300;
+    // Heavily modded generators can wait seconds for their own workers, so the far sight runs in slices: a slice that
+    // runs out is continued while the caster keeps aiming, and the heights found so far are cached.
+    private static final long FAR_SIGHT_BUDGET_NANOS = 4_000_000_000L;
+    // A running far sight is abandoned once the crosshair has moved this far from the line it is marching.
+    private static final double ABANDON_DEGREES = 2;
+    private static final int HEIGHT_CACHE_LIMIT = 200_000;
+    // Generator heights never change for a level, so they are kept across aims: a second look at the same range is quick.
+    private static final Map<ChunkGenerator, Map<Long, Integer>> GENERATOR_HEIGHTS = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
     public static final class Session {
         private final ServerPlayer player;
         private final ServerLevel level;
         private final int listedCost;
         private final double baseRange;
-        private final Map<Long, Integer> heights = new ConcurrentHashMap<>();
         private Vec3 dir;
         private Vec3 resolvedDir;
         private boolean resolving;
+        @Nullable
+        private Vec3 farDir;
+        // Read by the sight thread, so it can stop marching a line the crosshair has left.
+        private volatile int farGeneration;
+        private boolean reported;
         private boolean dirty;
         private int stableTicks;
         private State state = State.RESOLVING;
@@ -126,6 +144,8 @@ public class ShrinkEarthAim {
     public static void end(ServerPlayer player) {
         Session session = SESSIONS.remove(player.getUUID());
         if (session != null) {
+            // Stops a far sight still marching for this aim at its next sample.
+            session.farGeneration++;
             releaseTicket(session);
         }
     }
@@ -139,6 +159,9 @@ public class ShrinkEarthAim {
         if (angleDegrees(unit, session.dir) > RETARGET_DEGREES) {
             session.dir = unit;
             session.stableTicks = 0;
+            if (session.resolving && session.farDir != null && angleDegrees(unit, session.farDir) > ABANDON_DEGREES) {
+                session.farGeneration++;
+            }
             resolve(session);
         }
     }
@@ -158,9 +181,11 @@ public class ShrinkEarthAim {
     public static void onStep(ServerPlayer player, Vec3 dir) {
         Session session = get(player);
         if (session == null || session.state != State.READY || session.landing == null || !isValidDirection(dir)) {
+            LOGGER.debug("Shrink the Earth: step refused for {}, state {}", player.getScoreboardName(), session == null ? "no session" : session.state);
             return;
         }
         if (session.resolvedDir == null || angleDegrees(dir.normalize(), session.resolvedDir) > STEP_DIRECTION_DEGREES) {
+            LOGGER.debug("Shrink the Earth: step refused for {}, the crosshair moved off the landing", player.getScoreboardName());
             return;
         }
         MagicData magicData = MagicData.getPlayerMagicData(player);
@@ -170,6 +195,7 @@ public class ShrinkEarthAim {
         }
         boolean creativeFree = player.isCreative();
         if (magicData.getCastSource().consumesMana() && !creativeFree && magicData.getMana() < session.manaCost()) {
+            LOGGER.debug("Shrink the Earth: step refused for {}, needs {} mana", player.getScoreboardName(), session.manaCost());
             return;
         }
         session.stepDistance = session.distance();
@@ -227,6 +253,7 @@ public class ShrinkEarthAim {
         session.readiness = Math.max(session.readiness, 0.25f + 0.65f * full / 9f);
         if (full == 9) {
             Vec3 landing = ShrinkEarthTravel.landingAround(session.level, session.player, session.aim, session.player.position());
+            LOGGER.debug("Shrink the Earth: chunks at {} loaded after {} ticks, landing {}", session.ticket, session.loadingTicks, landing);
             if (landing != null) {
                 session.landing = landing;
                 session.readiness = 1f;
@@ -235,6 +262,7 @@ public class ShrinkEarthAim {
                 fail(session);
             }
         } else if (session.loadingTicks > LOAD_TIMEOUT_TICKS) {
+            LOGGER.warn("Shrink the Earth: chunks around {} did not load within {} ticks ({} of 9 ready)", session.ticket, LOAD_TIMEOUT_TICKS, full);
             fail(session);
         }
     }
@@ -260,6 +288,7 @@ public class ShrinkEarthAim {
             session.landing = landing;
             session.readiness = landing == null ? 0.25f : 1f;
             session.state = landing == null ? State.FAILED : State.READY;
+            LOGGER.debug("Shrink the Earth: near sight hit {} at {}, landing {}", sight.hit().getBlockPos(), eye.distanceTo(sight.hit().getLocation()), landing);
             return;
         }
         if (sight.exit() == null || !sight.exitedSideways()) {
@@ -269,61 +298,87 @@ public class ShrinkEarthAim {
         }
         // Past the loaded chunks: march over the generator's surface heights on a background thread.
         session.resolving = true;
+        session.farDir = dir;
+        int generation = ++session.farGeneration;
+        AtomicInteger samples = new AtomicInteger();
         if (session.state != State.READY && session.state != State.LOADING) {
             session.state = State.RESOLVING;
         }
         ServerLevel level = session.level;
         ChunkGenerator generator = level.getChunkSource().getGenerator();
         RandomState randomState = level.getChunkSource().randomState();
-        Map<Long, Integer> cache = session.heights;
+        Map<Long, Integer> cache = GENERATOR_HEIGHTS.computeIfAbsent(generator, g -> new ConcurrentHashMap<>());
         ShrinkEarthTravel.HeightSampler sampler = (x, z) -> {
+            if (session.farGeneration != generation) {
+                throw new CancellationException();
+            }
             long key = ChunkPos.asLong(x, z);
             Integer cached = cache.get(key);
             if (cached != null) {
                 return cached;
             }
+            samples.incrementAndGet();
             int height = generator.getBaseHeight(x, z, Heightmap.Types.WORLD_SURFACE_WG, level, randomState);
-            if (cache.size() < HEIGHT_CACHE_LIMIT) {
-                cache.put(key, height);
+            if (cache.size() >= HEIGHT_CACHE_LIMIT) {
+                cache.clear();
             }
+            cache.put(key, height);
             return height;
         };
         double startDistance = eye.distanceTo(sight.exit());
         int minY = level.getMinBuildHeight();
         int maxY = level.getMaxBuildHeight();
-        long deadline = System.nanoTime() + FAR_SIGHT_BUDGET_NANOS;
+        long started = System.nanoTime();
+        long deadline = started + FAR_SIGHT_BUDGET_NANOS;
+        long[] cpuNanos = {0};
         CompletableFuture.supplyAsync(() -> {
+            long cpuStart = CPU.getCurrentThreadCpuTime();
             try {
                 return new FarResult(ShrinkEarthTravel.marchFar(sampler, eye, dir, startDistance, ShrinkEarthTravel.SEARCH_HORIZON, minY, maxY, deadline), false);
             } catch (TimeoutException e) {
                 return new FarResult(null, true);
+            } finally {
+                cpuNanos[0] = CPU.getCurrentThreadCpuTime() - cpuStart;
             }
-        }, RESOLVER).whenComplete((result, error) -> level.getServer().execute(() -> onFarResolved(session, dir, result, error)));
+        }, RESOLVER).whenComplete((result, error) -> level.getServer().execute(
+                () -> onFarResolved(session, dir, result, error, samples.get(), (System.nanoTime() - started) / 1_000_000L, cpuNanos[0] / 1_000_000L)));
     }
 
     private record FarResult(@Nullable Vec3 aim, boolean timedOut) {
     }
 
-    private static void onFarResolved(Session session, Vec3 dir, @Nullable FarResult result, @Nullable Throwable error) {
+    private static void onFarResolved(Session session, Vec3 dir, @Nullable FarResult result, @Nullable Throwable error, int samples, long millis, long cpuMillis) {
         if (SESSIONS.get(session.player.getUUID()) != session) {
             return;
         }
         session.resolving = false;
-        if (session.dirty) {
+        Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+        boolean abandoned = cause instanceof CancellationException;
+        if (abandoned || session.dirty) {
             session.dirty = false;
             // A result for a nearly unchanged aim is still worth showing while the newer one is worked out.
             boolean close = angleDegrees(dir, session.dir) < 2;
-            if (close && result != null && result.aim() != null && error == null) {
+            if (!abandoned && close && result != null && result.aim() != null && cause == null) {
                 applyFar(session, result.aim());
             }
             resolve(session);
             return;
         }
-        if (error != null || result == null || result.timedOut()) {
+        if (cause == null && result != null && result.timedOut()) {
+            LOGGER.debug("Shrink the Earth: far sight still marching after {} ms ({} ms CPU) and {} height samples on {}", millis, cpuMillis, samples, generatorName(session));
+            resolve(session);
+            return;
+        }
+        if (cause != null || result == null) {
+            if (!session.reported) {
+                session.reported = true;
+                LOGGER.warn("Shrink the Earth: far sight failed after {} ms ({} ms CPU) and {} height samples on {}", millis, cpuMillis, samples, generatorName(session), cause);
+            }
             retarget(session, null, true);
             session.state = State.FAILED;
             return;
         }
+        LOGGER.debug("Shrink the Earth: far sight took {} ms ({} ms CPU) and {} height samples on {}, aim {}", millis, cpuMillis, samples, generatorName(session), result.aim());
         if (result.aim() == null) {
             retarget(session, null, true);
             session.state = State.NONE;
@@ -386,6 +441,10 @@ public class ShrinkEarthAim {
         session.ticksSinceSend = 0;
         PacketDistributor.sendToPlayer(session.player, new ShrinkEarthPackets.Target(session.state.ordinal(), mark == null ? Vec3.ZERO : mark,
                 mark != null, (float) distance, session.readiness, cost, affordable));
+    }
+
+    private static String generatorName(Session session) {
+        return session.level.getChunkSource().getGenerator().getClass().getName();
     }
 
     private static boolean isValidDirection(Vec3 dir) {

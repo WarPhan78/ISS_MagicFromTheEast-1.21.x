@@ -36,7 +36,7 @@ import java.util.Optional;
 public class ShrinkEarthSpell extends AbstractSpell {
     private final ResourceLocation spellId = new ResourceLocation(ISS_MagicFromTheEast.MOD_ID, "shrink_earth");
     // How long the cast can be held while aiming before it lapses.
-    private static final int AIM_TICKS = 200;
+    private static final int AIM_TICKS = 400;
     private static final double MOB_REACH = 48;
 
     @Override
