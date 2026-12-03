@@ -265,6 +265,9 @@
   "ui.iss_magicfromtheeast.shrink_earth_no_landing": "No safe ground at the crosshair",
   "ui.iss_magicfromtheeast.shrink_earth_unbounded": "No Range Limit",
   "ui.iss_magicfromtheeast.shrink_earth_mana": "This step needs %s mana",
+  "ui.iss_magicfromtheeast.shrink_earth_no_ground": "No ground found ahead",
+  "ui.iss_magicfromtheeast.shrink_earth_searching": "Still looking for ground ahead...",
+  "ui.iss_magicfromtheeast.shrink_earth_still_loading": "The ground ahead is still loading",
 
   "advancements.iss_magicfromtheeast.spell_book_spirit.title": "A Book Without Spine",
   "advancements.iss_magicfromtheeast.spell_book_spirit.description": "Obtain a Ritual Orihon by trading with an Onmyoji",

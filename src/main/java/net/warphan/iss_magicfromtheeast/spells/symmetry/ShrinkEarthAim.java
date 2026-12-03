@@ -2,7 +2,9 @@ package net.warphan.iss_magicfromtheeast.spells.symmetry;
 
 import com.mojang.logging.LogUtils;
 import io.redspace.ironsspellbooks.api.magic.MagicData;
-import io.redspace.ironsspellbooks.network.casting.CancelCastPacket;
+import io.redspace.ironsspellbooks.api.util.Utils;
+import net.minecraft.ChatFormatting;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
@@ -41,6 +43,45 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class ShrinkEarthAim {
     public enum State { NONE, RESOLVING, LOADING, READY, FAILED }
 
+    /**
+     * Why an aim ended without a step when its window ran out, and the hint the caster gets for it.
+     */
+    public enum GiveUp {
+        NOT_TAKEN("the landing was ready but no step was taken", null),
+        NO_GROUND("no ground along the sight", "ui.iss_magicfromtheeast.shrink_earth_no_ground"),
+        NO_SAFE_GROUND("no safe ground at the target", "ui.iss_magicfromtheeast.shrink_earth_no_landing"),
+        STILL_SEARCHING("the far sight was still sampling", "ui.iss_magicfromtheeast.shrink_earth_no_ground"),
+        STILL_LOADING("the chunks around the target were still loading", "ui.iss_magicfromtheeast.shrink_earth_still_loading");
+
+        private final String reason;
+        @Nullable
+        private final String hint;
+
+        GiveUp(String reason, @Nullable String hint) {
+            this.reason = reason;
+            this.hint = hint;
+        }
+
+        public String reason() {
+            return reason;
+        }
+
+        @Nullable
+        public String hint() {
+            return hint;
+        }
+    }
+
+    public static GiveUp giveUp(State state, boolean resolving) {
+        return switch (state) {
+            case READY -> GiveUp.NOT_TAKEN;
+            case FAILED -> GiveUp.NO_SAFE_GROUND;
+            case LOADING -> GiveUp.STILL_LOADING;
+            case RESOLVING -> GiveUp.STILL_SEARCHING;
+            case NONE -> resolving ? GiveUp.STILL_SEARCHING : GiveUp.NO_GROUND;
+        };
+    }
+
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final java.lang.management.ThreadMXBean CPU = java.lang.management.ManagementFactory.getThreadMXBean();
 
@@ -77,6 +118,10 @@ public class ShrinkEarthAim {
         // Read by the sight thread, so it can stop marching a line the crosshair has left.
         private volatile int farGeneration;
         private boolean reported;
+        private final long startedNanos = System.nanoTime();
+        private int farSamples;
+        private boolean noGroundLogged;
+        private boolean failLogged;
         private boolean dirty;
         private int stableTicks;
         private State state = State.RESOLVING;
@@ -167,11 +212,36 @@ public class ShrinkEarthAim {
     }
 
     public static void onCancel(ServerPlayer player) {
-        if (get(player) != null && MagicData.getPlayerMagicData(player).isCasting()) {
+        Session session = get(player);
+        if (session != null && MagicData.getPlayerMagicData(player).isCasting()) {
+            LOGGER.debug("Shrink the Earth: {} let go after {} ms ({})", player.getScoreboardName(), elapsedMillis(session), session.state);
             // Releasing the cast key is a cancel: no mana and no cooldown, as for any cancelled long cast.
-            CancelCastPacket.cancelCast(player, false);
+            Utils.serverSideCancelCast(player, false);
         }
         end(player);
+    }
+
+    /**
+     * The aim window ran out without a step: say why in the log and to the caster, then cancel without mana or cooldown.
+     */
+    public static void lapse(ServerPlayer player) {
+        Session session = get(player);
+        if (session != null && !session.stepping) {
+            GiveUp giveUp = giveUp(session.state, session.resolving);
+            LOGGER.info("Shrink the Earth: {} gave up after {} ms: {} ({} far samples)", player.getScoreboardName(), elapsedMillis(session),
+                    giveUp.reason(), session.farSamples);
+            if (giveUp.hint() != null) {
+                player.displayClientMessage(Component.translatable(giveUp.hint()).withStyle(ChatFormatting.GOLD), true);
+            }
+        }
+        if (MagicData.getPlayerMagicData(player).isCasting()) {
+            Utils.serverSideCancelCast(player, false);
+        }
+        end(player);
+    }
+
+    private static long elapsedMillis(Session session) {
+        return (System.nanoTime() - session.startedNanos) / 1_000_000L;
     }
 
     /**
@@ -270,6 +340,14 @@ public class ShrinkEarthAim {
     private static void fail(Session session) {
         session.state = State.FAILED;
         releaseTicket(session);
+        logNoSafeGround(session);
+    }
+
+    private static void logNoSafeGround(Session session) {
+        if (!session.failLogged) {
+            session.failLogged = true;
+            LOGGER.info("Shrink the Earth: no safe ground around {} after {} ms", session.aim, elapsedMillis(session));
+        }
     }
 
     private static void resolve(Session session) {
@@ -289,6 +367,9 @@ public class ShrinkEarthAim {
             session.readiness = landing == null ? 0.25f : 1f;
             session.state = landing == null ? State.FAILED : State.READY;
             LOGGER.debug("Shrink the Earth: near sight hit {} at {}, landing {}", sight.hit().getBlockPos(), eye.distanceTo(sight.hit().getLocation()), landing);
+            if (landing == null) {
+                logNoSafeGround(session);
+            }
             return;
         }
         if (sight.exit() == null || !sight.exitedSideways()) {
@@ -352,6 +433,7 @@ public class ShrinkEarthAim {
             return;
         }
         session.resolving = false;
+        session.farSamples += samples;
         Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
         boolean abandoned = cause instanceof CancellationException;
         if (abandoned || session.dirty) {
@@ -382,6 +464,11 @@ public class ShrinkEarthAim {
         if (result.aim() == null) {
             retarget(session, null, true);
             session.state = State.NONE;
+            if (!session.noGroundLogged) {
+                session.noGroundLogged = true;
+                LOGGER.info("Shrink the Earth: no ground along the sight within {} blocks after {} ms ({} far samples)",
+                        (int) ShrinkEarthTravel.SEARCH_HORIZON, elapsedMillis(session), session.farSamples);
+            }
             return;
         }
         applyFar(session, result.aim());
@@ -397,6 +484,9 @@ public class ShrinkEarthAim {
             Vec3 landing = ShrinkEarthTravel.landingAround(session.level, session.player, aim, session.player.position());
             session.landing = landing;
             session.state = landing == null ? State.FAILED : State.READY;
+            if (landing == null) {
+                logNoSafeGround(session);
+            }
             return;
         }
         if (sameChunk && previous == State.LOADING) {

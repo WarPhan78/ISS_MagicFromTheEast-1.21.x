@@ -5,7 +5,6 @@ import io.redspace.ironsspellbooks.api.events.SpellTeleportEvent;
 import io.redspace.ironsspellbooks.api.magic.MagicData;
 import io.redspace.ironsspellbooks.api.spells.*;
 import io.redspace.ironsspellbooks.api.util.Utils;
-import io.redspace.ironsspellbooks.network.casting.CancelCastPacket;
 import io.redspace.ironsspellbooks.registries.SoundRegistry;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
@@ -104,9 +103,9 @@ public class ShrinkEarthSpell extends AbstractSpell {
     @Override
     public void onServerCastTick(Level level, int spellLevel, LivingEntity entity, @Nullable MagicData playerMagicData) {
         super.onServerCastTick(level, spellLevel, entity, playerMagicData);
-        // Holding past the aim window lapses into a cancel rather than a step.
+        // Holding past the aim window lapses into a cancel rather than a step, with the reason in the log and the action bar.
         if (entity instanceof ServerPlayer player && playerMagicData != null && playerMagicData.getCastDurationRemaining() <= 1) {
-            CancelCastPacket.cancelCast(player, false);
+            ShrinkEarthAim.lapse(player);
         }
     }
 

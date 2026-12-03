@@ -179,6 +179,10 @@ public class ShrinkEarthClientEvents {
                 player.displayClientMessage(Component.translatable("ui.iss_magicfromtheeast.shrink_earth_no_landing").withStyle(ChatFormatting.GOLD), true);
             } else if (state == ShrinkEarthAim.State.READY.ordinal() && !affordable) {
                 player.displayClientMessage(Component.translatable("ui.iss_magicfromtheeast.shrink_earth_mana", cost).withStyle(ChatFormatting.AQUA), true);
+            } else if (state == ShrinkEarthAim.State.NONE.ordinal()) {
+                player.displayClientMessage(Component.translatable("ui.iss_magicfromtheeast.shrink_earth_no_ground").withStyle(ChatFormatting.GOLD), true);
+            } else if (state == ShrinkEarthAim.State.RESOLVING.ordinal() || state == ShrinkEarthAim.State.LOADING.ordinal()) {
+                player.displayClientMessage(Component.translatable("ui.iss_magicfromtheeast.shrink_earth_searching").withStyle(ChatFormatting.GRAY), true);
             }
         }
         forwardWasDown = forward;
