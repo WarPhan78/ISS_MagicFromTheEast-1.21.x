@@ -34,7 +34,7 @@
   "spell.iss_magicfromtheeast.jade_bullet": "Jade Bullet",
   "spell.iss_magicfromtheeast.jade_bullet.guide": "Throw a jade bullet that deal damage and create a small shockwave on impact",
   "spell.iss_magicfromtheeast.shrink_earth": "Shrink the Earth",
-  "spell.iss_magicfromtheeast.shrink_earth.guide": "Fold the land ahead and pull your destination to your feet, crossing a long stretch of ground in a single step. Shorter steps cost less mana and cooldown.",
+  "spell.iss_magicfromtheeast.shrink_earth.guide": "Hold the cast to draw the land under your crosshair toward you; once it is fully drawn in, step forward to stand there. Let go to cancel. There is no range limit: near steps are cheap, and past the base range the cost grows slowly with distance.",
 
   "spell.iss_magicfromtheeast.soul_catalyst": "Soul Catalyst",
   "spell.iss_magicfromtheeast.soul_catalyst.guide": "After done casting, release a barrage of soul skulls, apply soulburn effect on hit",
@@ -261,8 +261,10 @@
   "ui.iss_magicfromtheeast.undead_damaging": "%d Damage to Undead",
   "ui.iss_magicfromtheeast.reverse_healing": "%d%% Damage to Heal",
   "ui.iss_magicfromtheeast.split_projectile_count": "%d Split Projectile",
-  "ui.iss_magicfromtheeast.shrink_earth_scaling": "%d%%-100%% Cost & Cooldown by Distance",
-  "ui.iss_magicfromtheeast.shrink_earth_no_landing": "No safe ground to step onto",
+  "ui.iss_magicfromtheeast.shrink_earth_scaling": "%d%%-100%% Cost & Cooldown Within Range",
+  "ui.iss_magicfromtheeast.shrink_earth_no_landing": "No safe ground at the crosshair",
+  "ui.iss_magicfromtheeast.shrink_earth_unbounded": "No Range Limit",
+  "ui.iss_magicfromtheeast.shrink_earth_mana": "This step needs %s mana",
 
   "advancements.iss_magicfromtheeast.spell_book_spirit.title": "A Book Without Spine",
   "advancements.iss_magicfromtheeast.spell_book_spirit.description": "Obtain a Ritual Orihon by trading with an Onmyoji",

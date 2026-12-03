@@ -34,7 +34,7 @@
   "spell.iss_magicfromtheeast.jade_bullet": "玉石飞弹",
   "spell.iss_magicfromtheeast.jade_bullet.guide": "投掷一枚玉石飞弹，命中时产生小型冲击波并造成伤害",
   "spell.iss_magicfromtheeast.shrink_earth": "缩地成寸",
-  "spell.iss_magicfromtheeast.shrink_earth.guide": "折叠前方大地，将目的地拉至脚下，一步跨越大片土地。距离越短，法力消耗与冷却越少。",
+  "spell.iss_magicfromtheeast.shrink_earth.guide": "按住施法，将准星所指的远方大地拉到眼前；完全拉近后向前迈步，即可一步抵达。松开即取消。距离不设上限：近距离消耗很少，超出基础距离后消耗随距离缓慢增长。",
 
   "spell.iss_magicfromtheeast.soul_catalyst": "灵魂触媒",
   "spell.iss_magicfromtheeast.soul_catalyst.guide": "施法后，释放一连串灵魂头颅，命中后施加魂焰灼烧效果",
@@ -252,8 +252,10 @@
   "ui.iss_magicfromtheeast.undead_damaging": "%d 点亡灵生物伤害",
   "ui.iss_magicfromtheeast.reverse_healing": "%d%% 伤害转化为血量",
   "ui.iss_magicfromtheeast.split_projectile_count": "%d 枚影分身手里剑",
-  "ui.iss_magicfromtheeast.shrink_earth_scaling": "消耗与冷却随距离：%d%%~100%%",
-  "ui.iss_magicfromtheeast.shrink_earth_no_landing": "前方没有可落脚的安全地面",
+  "ui.iss_magicfromtheeast.shrink_earth_scaling": "距离内消耗与冷却：%d%%~100%%",
+  "ui.iss_magicfromtheeast.shrink_earth_no_landing": "准星处没有可落脚的安全地面",
+  "ui.iss_magicfromtheeast.shrink_earth_unbounded": "距离无上限",
+  "ui.iss_magicfromtheeast.shrink_earth_mana": "这一步需要 %s 点法力",
 
   "advancements.iss_magicfromtheeast.spell_book_spirit.title": "无脊之书！",
   "advancements.iss_magicfromtheeast.spell_book_spirit.description": "向阴阳师交易得到祭祀折本",

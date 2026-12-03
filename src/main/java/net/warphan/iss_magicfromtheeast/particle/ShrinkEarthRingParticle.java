@@ -20,7 +20,7 @@ public class ShrinkEarthRingParticle extends TextureSheetParticle {
     private static final int FADE_OUT = 5;
     private static final float SPIN = 0.1f;
 
-    private final float radius;
+    private float radius;
     private boolean held;
 
     ShrinkEarthRingParticle(ClientLevel level, double x, double y, double z, SpriteSet sprites, ShrinkEarthRingParticleOptions options) {
@@ -48,6 +48,10 @@ public class ShrinkEarthRingParticle extends TextureSheetParticle {
     public void holdAt(Vec3 pos) {
         this.held = true;
         this.setPos(pos.x, pos.y, pos.z);
+    }
+
+    public void setRadius(float radius) {
+        this.radius = radius;
     }
 
     /**

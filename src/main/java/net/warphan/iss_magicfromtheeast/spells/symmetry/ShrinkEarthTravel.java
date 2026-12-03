@@ -3,7 +3,6 @@ package net.warphan.iss_magicfromtheeast.spells.symmetry;
 import io.redspace.ironsspellbooks.api.util.Utils;
 import io.redspace.ironsspellbooks.capabilities.magic.MagicManager;
 import io.redspace.ironsspellbooks.particle.BlastwaveParticleOptions;
-import io.redspace.ironsspellbooks.particle.FogParticleOptions;
 import io.redspace.ironsspellbooks.particle.TraceParticleOptions;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -14,16 +13,18 @@ import net.minecraft.sounds.SoundSource;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
-import net.minecraft.world.entity.EntityDimensions;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Pose;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -31,94 +32,146 @@ import net.warphan.iss_magicfromtheeast.particle.ShrinkEarthRingParticleOptions;
 import org.joml.Vector3f;
 
 import javax.annotation.Nullable;
+import java.util.concurrent.TimeoutException;
 
 /**
- * Landing and path solving for Shrink the Earth, plus the server side effects. Shared by the server and the caster's
- * client (aiming preview), so it only reads the level.
+ * Targeting, landing and cost rules for Shrink the Earth, plus its server side effects.
+ * <p>
+ * The landing is whatever block the crosshair rests on, with no range limit. Inside loaded chunks the sight line is
+ * traced through real blocks; past them it is marched over the world generator's surface heights, so far terrain that
+ * the server has not loaded can still be picked. Nothing here loads chunks.
  */
 public class ShrinkEarthTravel {
     public static final float MIN_COST_FRACTION = 0.4f;
+    // Mana added for every e-fold of distance past the base range.
+    public static final float FAR_MANA_PER_E_FOLD = 40f;
     public static final float RING_RADIUS = 1.8f;
+    public static final double SEARCH_HORIZON = 4096;
     private static final double MIN_DISTANCE = 1.5;
     private static final double STEP_BACK = 0.75;
-    private static final double BLOCKS_PER_TICK = 2.6;
-    private static final int MIN_TICKS = 4;
-    private static final int MAX_TICKS = 12;
-    private static final double MAX_STEP = 8;
-    private static final double PATH_STEP = 0.3;
-    private static final double[] ARCS = {0, 0.75, 1.5, 2.5, 4, 6};
+    private static final double FAR_LANDING_SEARCH = 12;
     private static final Vector3f WHITE = new Vector3f(1f, 1f, 1f);
     private static final Vector3f JADE = new Vector3f(0f, 0.64f, 0.42f);
-    private static final Vector3f JADE_MIST = new Vector3f(0.78f, 1f, 0.9f);
 
-    public static ShrinkEarthSpell.ShrinkEarthCastData plan(Level level, LivingEntity entity, float range) {
-        Vec3 dest = findLanding(level, entity, range);
-        if (dest == null) {
-            return ShrinkEarthSpell.ShrinkEarthCastData.noLanding();
-        }
-        Vec3 start = entity.position();
-        double distance = start.distanceTo(dest);
-        float costFraction = MIN_COST_FRACTION + (1 - MIN_COST_FRACTION) * Mth.clamp((float) (distance / Math.max(range, 1f)), 0f, 1f);
-        double arc = findArc(level, entity, start, dest);
-        int ticks = glideTicks(distance + 2 * Math.max(arc, 0));
-        return new ShrinkEarthSpell.ShrinkEarthCastData(start, dest, (float) Math.max(arc, 0), ticks, arc >= 0, costFraction);
-    }
+    // ---- Cost ----------------------------------------------------------------------------------------------------
 
     /**
-     * Glide duration for a path of the given length. Long glides (high spell power, deep drops) take longer, so no
-     * tick moves further than the server accepts from a player.
+     * Mana for a step of {@code distance} blocks. Up to the base range it runs from 40% to 100% of the listed cost, as
+     * the teleport spells do; past it, it grows with the logarithm of the distance, so each doubling adds the same
+     * amount and a step across a mountain range stays affordable for a well equipped caster.
      */
-    public static int glideTicks(double length) {
-        return Math.max(Mth.clamp(Mth.ceil(length / BLOCKS_PER_TICK), MIN_TICKS, MAX_TICKS), Mth.ceil(length * 2 / MAX_STEP));
+    public static int manaCost(int listedCost, double distance, double baseRange) {
+        double range = Math.max(baseRange, 1);
+        if (distance <= range) {
+            return Math.round(listedCost * nearFraction(distance, range));
+        }
+        return Math.round((float) (listedCost + FAR_MANA_PER_E_FOLD * Math.log(distance / range)));
     }
 
     /**
-     * Finds safe ground along the caster's look direction, at most {@code range} blocks ahead, or null when there is none.
-     * Walls are climbed when low and stopped in front of otherwise; liquids, hazards and drops past the void are
-     * avoided by stepping back toward the caster.
+     * Factor on the spell's cooldown for a step of {@code distance} blocks: 40% to 100% up to the base range, then one
+     * more cooldown for every e-fold of distance.
+     */
+    public static float cooldownFactor(double distance, double baseRange) {
+        double range = Math.max(baseRange, 1);
+        if (distance <= range) {
+            return nearFraction(distance, range);
+        }
+        return (float) (1 + Math.log(distance / range));
+    }
+
+    private static float nearFraction(double distance, double range) {
+        return MIN_COST_FRACTION + (1 - MIN_COST_FRACTION) * Mth.clamp((float) (distance / range), 0f, 1f);
+    }
+
+    // ---- Near sight: real blocks in loaded chunks --------------------------------------------------------------------
+
+    /**
+     * Result of tracing the sight line through loaded chunks: the block or fluid it hit, or the point where it left the
+     * loaded area (or the world's height range) without hitting anything.
+     */
+    public record Sight(@Nullable BlockHitResult hit, @Nullable Vec3 exit, boolean exitedSideways) {
+    }
+
+    public static Sight castSight(Level level, Entity entity, Vec3 eye, Vec3 dir, double maxDistance) {
+        Vec3 end = eye.add(dir.scale(maxDistance));
+        ClipContext.Fluid fluidMode = level.getFluidState(BlockPos.containing(eye)).isEmpty() ? ClipContext.Fluid.ANY : ClipContext.Fluid.NONE;
+        CollisionContext collision = CollisionContext.of(entity);
+        Sight result = BlockGetter.traverseBlocks(eye, end, level, (lvl, pos) -> {
+            if (lvl.isOutsideBuildHeight(pos)) {
+                return new Sight(null, exitPoint(eye, dir, pos), false);
+            }
+            if (!lvl.isLoaded(pos)) {
+                return new Sight(null, exitPoint(eye, dir, pos), true);
+            }
+            BlockState state = lvl.getBlockState(pos);
+            BlockHitResult blockHit = lvl.clipWithInteractionOverride(eye, end, pos, state.getCollisionShape(lvl, pos, collision), state);
+            BlockHitResult fluidHit = null;
+            if (fluidMode == ClipContext.Fluid.ANY) {
+                FluidState fluid = lvl.getFluidState(pos);
+                if (!fluid.isEmpty()) {
+                    fluidHit = fluid.getShape(lvl, pos).clip(eye, end, pos);
+                }
+            }
+            BlockHitResult nearest = nearest(eye, blockHit, fluidHit);
+            return nearest == null ? null : new Sight(nearest, null, false);
+        }, lvl -> new Sight(null, null, false));
+        return result;
+    }
+
+    private static Vec3 exitPoint(Vec3 eye, Vec3 dir, BlockPos pos) {
+        // Distance along the sight line to this block's centre is close enough to mark where the known world ends.
+        double t = Math.max(0, pos.getCenter().subtract(eye).dot(dir));
+        return eye.add(dir.scale(t));
+    }
+
+    @Nullable
+    private static BlockHitResult nearest(Vec3 eye, @Nullable BlockHitResult a, @Nullable BlockHitResult b) {
+        if (a == null) {
+            return b;
+        }
+        if (b == null) {
+            return a;
+        }
+        return a.getLocation().distanceToSqr(eye) <= b.getLocation().distanceToSqr(eye) ? a : b;
+    }
+
+    /**
+     * The landing for a step aimed at {@code hit} in loaded chunks. Walls are climbed when low and stopped in front of
+     * otherwise; liquids and hazards are avoided by walking back along the sight line toward the caster.
      */
     @Nullable
-    public static Vec3 findLanding(Level level, LivingEntity entity, double range) {
-        Vec3 eye = entity.getEyePosition();
-        Vec3 look = entity.getLookAngle();
-        double flat = Math.sqrt(look.x * look.x + look.z * look.z);
-        if (flat < 0.05) {
-            return null;
-        }
-        Vec3 horizontal = new Vec3(look.x / flat, 0, look.z / flat);
-        ClipContext.Fluid fluidMode = level.getFluidState(BlockPos.containing(eye)).isEmpty() ? ClipContext.Fluid.ANY : ClipContext.Fluid.NONE;
-        BlockHitResult hit = level.clip(new ClipContext(eye, eye.add(look.scale(range)), ClipContext.Block.COLLIDER, fluidMode, entity));
+    public static Vec3 landingFromHit(Level level, LivingEntity entity, Vec3 eye, Vec3 dir, BlockHitResult hit) {
+        double flat = Math.sqrt(dir.x * dir.x + dir.z * dir.z);
         Vec3 reach = hit.getLocation();
-        int maxDrop = Mth.ceil(range) + 8;
-
-        Vec3 landing = null;
-        if (hit.getType() == HitResult.Type.BLOCK) {
-            BlockPos pos = hit.getBlockPos();
-            Direction face = hit.getDirection();
-            if (face == Direction.UP) {
-                landing = standingSpot(level, entity, pos.getX() + 0.5, pos.getZ() + 0.5, pos.getY() + 1, 2);
-            } else if (face.getAxis().isHorizontal()) {
-                landing = standingSpot(level, entity, pos.getX() + 0.5, pos.getZ() + 0.5, pos.getY() + 2, 2);
-                if (landing == null) {
-                    Vec3 front = reach.subtract(horizontal.scale(entity.getBbWidth() * 0.5 + 0.35));
-                    landing = standingSpot(level, entity, front.x, front.z, front.y, maxDrop);
-                }
-            } else {
-                Vec3 below = reach.subtract(look.scale(0.5));
-                landing = standingSpot(level, entity, below.x, below.z, below.y, maxDrop);
+        int maxDrop = 24;
+        BlockPos pos = hit.getBlockPos();
+        Direction face = hit.getDirection();
+        Vec3 landing;
+        if (face == Direction.UP) {
+            landing = standingSpot(level, entity, pos.getX() + 0.5, pos.getZ() + 0.5, pos.getY() + 1, 2);
+        } else if (face.getAxis().isHorizontal()) {
+            landing = standingSpot(level, entity, pos.getX() + 0.5, pos.getZ() + 0.5, pos.getY() + 2, 2);
+            if (landing == null && flat > 1.0E-3) {
+                Vec3 front = reach.subtract(new Vec3(dir.x / flat, 0, dir.z / flat).scale(entity.getBbWidth() * 0.5 + 0.35));
+                landing = standingSpot(level, entity, front.x, front.z, front.y, maxDrop);
             }
         } else {
-            landing = standingSpot(level, entity, reach.x, reach.z, reach.y, maxDrop);
+            Vec3 below = reach.subtract(dir.scale(0.5));
+            landing = standingSpot(level, entity, below.x, below.z, below.y, maxDrop);
         }
         if (landing != null && landing.distanceTo(entity.position()) >= MIN_DISTANCE) {
             return landing;
         }
-
+        if (flat < 0.05) {
+            return null;
+        }
         // Walk back along the (clear) sight line until there is ground to stand on.
+        Vec3 horizontal = new Vec3(dir.x / flat, 0, dir.z / flat);
         double reachFlat = Math.sqrt(Math.pow(reach.x - eye.x, 2) + Math.pow(reach.z - eye.z, 2));
         long lastColumn = Long.MIN_VALUE;
         for (double d = reachFlat - STEP_BACK; d >= MIN_DISTANCE; d -= STEP_BACK) {
-            Vec3 point = new Vec3(eye.x + horizontal.x * d, eye.y + look.y / flat * d, eye.z + horizontal.z * d);
+            Vec3 point = new Vec3(eye.x + horizontal.x * d, eye.y + dir.y / flat * d, eye.z + horizontal.z * d);
             long column = BlockPos.asLong(Mth.floor(point.x), 0, Mth.floor(point.z));
             if (column == lastColumn) {
                 continue;
@@ -131,6 +184,98 @@ public class ShrinkEarthTravel {
         }
         return null;
     }
+
+    /**
+     * Near-only landing along the entity's look: used by mob casters and by the local tests. Returns null when the
+     * crosshair rests on nothing inside loaded chunks.
+     */
+    @Nullable
+    public static Vec3 findLanding(Level level, LivingEntity entity, double maxDistance) {
+        Vec3 eye = entity.getEyePosition();
+        Vec3 dir = entity.getLookAngle();
+        Sight sight = castSight(level, entity, eye, dir, maxDistance);
+        return sight.hit() == null ? null : landingFromHit(level, entity, eye, dir, sight.hit());
+    }
+
+    // ---- Far sight: generator heights past the loaded chunks ---------------------------------------------------------
+
+    /**
+     * Surface height (the first free block above the terrain or water) of a column that need not be loaded.
+     */
+    public interface HeightSampler {
+        int surface(int x, int z);
+    }
+
+    /**
+     * Marches the sight line from {@code startDistance} until it dips under the sampled surface and returns that point
+     * on the surface, or null when it leaves the world or the horizon first. Steps grow with the distance, and the
+     * crossing is refined by bisection so the mark sits where the crosshair is.
+     */
+    @Nullable
+    public static Vec3 marchFar(HeightSampler heights, Vec3 eye, Vec3 dir, double startDistance, double maxDistance,
+                                int minY, int maxY, long deadlineNanos) throws TimeoutException {
+        double previous = startDistance;
+        double t = startDistance;
+        while (t < maxDistance) {
+            t = Math.min(maxDistance, t + Mth.clamp(t * 0.015, 2, 12));
+            Vec3 point = eye.add(dir.scale(t));
+            if (point.y < minY || (point.y > maxY + 64 && dir.y >= 0)) {
+                return null;
+            }
+            if (point.y <= heights.surface(Mth.floor(point.x), Mth.floor(point.z))) {
+                double low = previous;
+                double high = t;
+                for (int i = 0; i < 10; i++) {
+                    double mid = (low + high) * 0.5;
+                    Vec3 p = eye.add(dir.scale(mid));
+                    if (p.y <= heights.surface(Mth.floor(p.x), Mth.floor(p.z))) {
+                        high = mid;
+                    } else {
+                        low = mid;
+                    }
+                }
+                Vec3 hit = eye.add(dir.scale(high));
+                return new Vec3(hit.x, heights.surface(Mth.floor(hit.x), Mth.floor(hit.z)), hit.z);
+            }
+            if (System.nanoTime() > deadlineNanos) {
+                throw new TimeoutException();
+            }
+            previous = t;
+        }
+        return null;
+    }
+
+    /**
+     * The landing near a far aim point once its chunks are loaded: the surface of the aimed column, or of the nearest
+     * safe column walking back toward the caster.
+     */
+    @Nullable
+    public static Vec3 landingAround(Level level, LivingEntity entity, Vec3 aim, Vec3 casterPos) {
+        Vec3 back = casterPos.subtract(aim).multiply(1, 0, 1);
+        Vec3 toward = back.lengthSqr() < 1.0E-6 ? Vec3.ZERO : back.normalize();
+        long lastColumn = Long.MIN_VALUE;
+        for (double d = 0; d <= FAR_LANDING_SEARCH; d += 0.5) {
+            Vec3 p = aim.add(toward.scale(d));
+            int x = Mth.floor(p.x);
+            int z = Mth.floor(p.z);
+            long column = BlockPos.asLong(x, 0, z);
+            if (column == lastColumn) {
+                continue;
+            }
+            lastColumn = column;
+            if (!level.isLoaded(new BlockPos(x, level.getMinBuildHeight(), z))) {
+                continue;
+            }
+            int top = level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z);
+            Vec3 spot = standingSpot(level, entity, x + 0.5, z + 0.5, top, 32);
+            if (spot != null) {
+                return spot;
+            }
+        }
+        return null;
+    }
+
+    // ---- Standing checks ------------------------------------------------------------------------------------------
 
     /**
      * Scans down the block column at (x, z) from {@code topY} for the first surface the caster can stand on, and
@@ -161,7 +306,7 @@ public class ShrinkEarthTravel {
     }
 
     private static boolean isSafeToStand(Level level, LivingEntity entity, Vec3 feet, BlockPos support) {
-        AABB box = standingBox(entity, feet);
+        AABB box = entity.getDimensions(Pose.STANDING).makeBoundingBox(feet.x, feet.y + 0.01, feet.z);
         if (!level.getWorldBorder().isWithinBounds(box) || !level.noCollision(entity, box) || level.containsAnyLiquid(box)) {
             return false;
         }
@@ -171,10 +316,6 @@ public class ShrinkEarthTravel {
         return level.getBlockStates(box).noneMatch(ShrinkEarthTravel::isHazard);
     }
 
-    private static AABB standingBox(LivingEntity entity, Vec3 feet) {
-        return entity.getDimensions(Pose.STANDING).makeBoundingBox(feet.x, feet.y + 0.01, feet.z);
-    }
-
     private static boolean isHazard(BlockState state) {
         return state.is(BlockTags.FIRE) || state.is(BlockTags.CAMPFIRES) || state.is(Blocks.MAGMA_BLOCK)
                 || state.is(Blocks.CACTUS) || state.is(Blocks.SWEET_BERRY_BUSH) || state.is(Blocks.WITHER_ROSE)
@@ -182,82 +323,22 @@ public class ShrinkEarthTravel {
                 || state.is(Blocks.LAVA_CAULDRON) || state.getFluidState().is(FluidTags.LAVA);
     }
 
-    /**
-     * Returns the lowest arc height that keeps the caster's body clear of blocks and hazards along the whole glide,
-     * or -1 when no glide fits and the caster should be moved at once instead.
-     */
-    public static double findArc(Level level, LivingEntity entity, Vec3 start, Vec3 dest) {
-        double distance = start.distanceTo(dest);
-        EntityDimensions dimensions = entity.getDimensions(Pose.STANDING);
-        for (double arc : ARCS) {
-            if (arc > 0 && arc > distance * 0.5) {
-                break;
-            }
-            if (isPathClear(level, entity, dimensions, start, dest, arc)) {
-                return arc;
-            }
-        }
-        return -1;
-    }
-
-    private static boolean isPathClear(Level level, LivingEntity entity, EntityDimensions dimensions, Vec3 start, Vec3 dest, double arc) {
-        int steps = Math.max(2, Mth.ceil((start.distanceTo(dest) + arc * 2) / PATH_STEP));
-        for (int i = 1; i <= steps; i++) {
-            Vec3 point = pathPoint(start, dest, arc, (double) i / steps);
-            // A little wider than the body, so the straight moves between ticks stay clear as well.
-            AABB box = dimensions.makeBoundingBox(point.x, point.y + 0.02, point.z).inflate(0.05, 0, 0.05);
-            if (!level.noCollision(entity, box) || level.getBlockStates(box).anyMatch(ShrinkEarthTravel::isHazard)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * The glide path at {@code t} in [0, 1]. Height changes lead when climbing and trail when descending, so the body
-     * clears a ledge before reaching it and leaves a cliff edge before dropping; {@code arc} lifts the middle.
-     */
-    public static Vec3 pathPoint(Vec3 start, Vec3 dest, double arc, double t) {
-        double rise = dest.y > start.y ? 1 - (1 - t) * (1 - t) : (dest.y < start.y ? t * t : t);
-        return new Vec3(
-                Mth.lerp(t, start.x, dest.x),
-                Mth.lerp(rise, start.y, dest.y) + arc * 4 * t * (1 - t),
-                Mth.lerp(t, start.z, dest.z));
-    }
-
-    public static double ease(double t) {
-        return t * t * (3 - 2 * t);
-    }
-
-    public static void destinationRing(ServerLevel level, Vec3 dest, int lifetime) {
-        MagicManager.spawnParticles(level, new ShrinkEarthRingParticleOptions(RING_RADIUS, lifetime), dest.x, dest.y, dest.z, 0, 0, 0, 0, 0, true);
-    }
+    // ---- Effects --------------------------------------------------------------------------------------------------
 
     public static void departureEffects(ServerLevel level, LivingEntity entity, Vec3 start, Vec3 dest) {
         Vec3 direction = dest.subtract(start).normalize();
-        for (int i = 0; i < 10; i++) {
+        for (int i = 0; i < 14; i++) {
             Vec3 from = new Vec3(entity.getRandomX(0.6), entity.getY() + Utils.random.nextDouble() * entity.getBbHeight(), entity.getRandomZ(0.6));
             Vec3 to = from.add(direction.scale(2));
-            Vec3 motion = direction.scale(0.4 + Utils.random.nextDouble() * 0.4);
+            Vec3 motion = direction.scale(0.5 + Utils.random.nextDouble() * 0.5);
             level.sendParticles(new TraceParticleOptions(new Vector3f((float) to.x, (float) to.y, (float) to.z), WHITE), from.x, from.y, from.z, 0, motion.x, motion.y, motion.z, 1);
         }
-        level.sendParticles(new FogParticleOptions(JADE_MIST, 0.6f), start.x, start.y + 0.2, start.z, 6, 0.4, 0.05, 0.4, 0.02);
-        MagicManager.spawnParticles(level, new ShrinkEarthRingParticleOptions(RING_RADIUS * 0.8f, 8), start.x, start.y, start.z, 0, 0, 0, 0, 0, false);
-    }
-
-    public static void trail(ServerLevel level, LivingEntity entity, Vec3 motion) {
-        if (motion.lengthSqr() < 0.04) {
-            return;
-        }
-        Vec3 direction = motion.normalize();
-        for (int i = 0; i < 2; i++) {
-            Vec3 from = new Vec3(entity.getRandomX(0.8), entity.getY() + Utils.random.nextDouble() * entity.getBbHeight(), entity.getRandomZ(0.8));
-            Vec3 to = from.add(direction.scale(2));
-            level.sendParticles(new TraceParticleOptions(new Vector3f((float) to.x, (float) to.y, (float) to.z), WHITE), from.x, from.y, from.z, 0, direction.x * 0.3, direction.y * 0.3, direction.z * 0.3, 1);
-        }
+        MagicManager.spawnParticles(level, new ShrinkEarthRingParticleOptions(RING_RADIUS * 0.8f, 10), start.x, start.y, start.z, 0, 0, 0, 0, 0, false);
+        level.sendParticles(ParticleTypes.FLASH, start.x, start.y + 1, start.z, 1, 0, 0, 0, 0);
     }
 
     public static void arrivalEffects(ServerLevel level, Vec3 dest) {
+        MagicManager.spawnParticles(level, new ShrinkEarthRingParticleOptions(RING_RADIUS, 16), dest.x, dest.y, dest.z, 0, 0, 0, 0, 0, true);
         level.sendParticles(new BlastwaveParticleOptions(JADE, RING_RADIUS * 1.6f), dest.x, dest.y + 0.05, dest.z, 0, 0, 0, 0, 0);
         for (int i = 0; i < 8; i++) {
             double angle = i * Mth.TWO_PI / 8 + Utils.random.nextDouble() * 0.4;
