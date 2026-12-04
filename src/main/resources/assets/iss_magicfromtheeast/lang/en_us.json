@@ -34,7 +34,7 @@
   "spell.iss_magicfromtheeast.jade_bullet": "Jade Bullet",
   "spell.iss_magicfromtheeast.jade_bullet.guide": "Throw a jade bullet that deal damage and create a small shockwave on impact",
   "spell.iss_magicfromtheeast.shrink_earth": "Shrink the Earth",
-  "spell.iss_magicfromtheeast.shrink_earth.guide": "Hold the cast to draw the land under your crosshair toward you; once it is fully drawn in, step forward to stand there. Let go to cancel. There is no range limit: near steps are cheap, and past the base range the cost grows slowly with distance.",
+  "spell.iss_magicfromtheeast.shrink_earth.guide": "Hold the cast to draw the land under your crosshair toward you; once it is fully drawn in, step forward to stand there. Let go to cancel. There is no range limit: near and middle steps are cheap, while far steps cost more with every block.",
 
   "spell.iss_magicfromtheeast.soul_catalyst": "Soul Catalyst",
   "spell.iss_magicfromtheeast.soul_catalyst.guide": "After done casting, release a barrage of soul skulls, apply soulburn effect on hit",
