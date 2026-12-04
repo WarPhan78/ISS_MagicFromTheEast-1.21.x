@@ -35,6 +35,7 @@ public class MFTESpellRegistries extends SpellRegistry {
     public static final Supplier<AbstractSpell> CLOUD_RIDE_SPELL = registerSpell(new CloudRideSpell());
     public static final Supplier<AbstractSpell> NEPHRITE_SLASH_SPELL = registerSpell(new NephriteSlashSpell());
     public static final Supplier<AbstractSpell> JADE_BULLET_SPELL = registerSpell(new JadeBulletSpell());
+    public static final Supplier<AbstractSpell> SHRINK_EARTH_SPELL = registerSpell(new ShrinkEarthSpell());
 
     //SPIRIT SPELLS
     public static final Supplier<AbstractSpell> SOUL_CATALYST_SPELL = registerSpell(new SoulCatalystSpell());

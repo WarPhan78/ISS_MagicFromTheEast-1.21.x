@@ -36,6 +36,7 @@ import net.warphan.iss_magicfromtheeast.entity.spells.sword_dance.JadeSwordRende
 import net.warphan.iss_magicfromtheeast.entity.spirit_arrow.SpiritArrowRenderer;
 import net.warphan.iss_magicfromtheeast.particle.JadeShatterParticle;
 import net.warphan.iss_magicfromtheeast.particle.JadeSlashParticle;
+import net.warphan.iss_magicfromtheeast.particle.ShrinkEarthRingParticle;
 import net.warphan.iss_magicfromtheeast.registries.MFTEItemRegistries;
 import net.warphan.iss_magicfromtheeast.registries.MFTEEntityRegistries;
 import net.warphan.iss_magicfromtheeast.registries.MFTEFluidRegistries;
@@ -49,6 +50,7 @@ public class ClientSetup {
     public static void registerParticles(RegisterParticleProvidersEvent event) {
         event.registerSpriteSet(MFTEParticleRegistries.JADE_SHATTER_PARTICLE.get(), JadeShatterParticle.Provider::new);
         event.registerSpriteSet(MFTEParticleRegistries.JADE_SLASH_PARTICLE.get(), JadeSlashParticle.Provider::new);
+        event.registerSpriteSet(MFTEParticleRegistries.SHRINK_EARTH_RING_PARTICLE.get(), ShrinkEarthRingParticle.Provider::new);
     }
 
     @SubscribeEvent
